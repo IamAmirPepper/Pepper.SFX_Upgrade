@@ -6,6 +6,7 @@ using System.IO.Compression;
 using System.Text;
 using System.Text.RegularExpressions;
 using UnityEditor;
+using UnityEditor.Compilation;
 using UnityEngine;
 
 namespace AudioSystem.UpdateToPaid.Editor
@@ -117,26 +118,32 @@ namespace AudioSystem.UpdateToPaid.Editor
                 : $"UpgradeMap.json: {_mapError}" });
             if (!mapOk) { _preflightRan = true; _preflightOk = false; return; }
 
-            // 2. Text serialization — the rewrite is text-only, hard requirement.
-            bool textMode = EditorSettings.serializationMode == SerializationMode.ForceText;
-            _preflight.Add(new Check { Ok = textMode, Label = textMode
-                ? "Asset serialization is Force Text."
-                : "Asset serialization is NOT Force Text — enable it: Edit ▸ Project Settings ▸ Editor ▸ Asset Serialization = Force Text, then re-run." });
-
-            // 3. Free DLLs must be gone (identical assembly names cannot coexist with the source).
-            bool dllsGone = true;
+            // Which free DLLs are still here. Worked out first: the advice in check 2 depends on it.
+            var dllsPresent = new List<string>();
             foreach (var dll in _map.dlls)
             {
                 // GUIDToAssetPath returns the LAST-KNOWN path even after the asset/package is
                 // removed (the guid→path table is not purged), so the mapping alone is not proof
                 // of presence — confirm the asset actually loads before failing the check.
                 string p = AssetDatabase.GUIDToAssetPath(dll.guid);
-                if (!string.IsNullOrEmpty(p) && AssetDatabase.LoadMainAssetAtPath(p) != null)
-                {
-                    dllsGone = false;
-                    _preflight.Add(new Check { Ok = false, Label = $"Free DLL still present: '{p}' — remove the free package first." });
-                }
+                if (!string.IsNullOrEmpty(p) && AssetDatabase.LoadMainAssetAtPath(p) != null) dllsPresent.Add(p);
             }
+            bool dllsGone = dllsPresent.Count == 0;
+
+            // 2. Every file that points at the free DLLs is text: the rewrite reads nothing else. The files
+            // themselves are checked, not the project setting: Unity can't convert a prefab whose scripts are
+            // missing, so switching to Force Text after free is gone leaves prefabs in binary with the setting right.
+            var binary = FindBinaryUsers(_map);
+            bool textOk = binary.Count == 0;
+            _preflight.Add(new Check { Ok = textOk, Label = textOk
+                ? "Every file that uses Pepper is saved as text."
+                : BinaryProblem(binary, dllsGone) });
+
+            // 3. Free DLLs must be gone (identical assembly names cannot coexist with the source).
+            foreach (string p in dllsPresent)
+                _preflight.Add(new Check { Ok = false, Label = $"Free DLL still present: '{p}'. " + (textOk
+                    ? "Remove the free package."
+                    : "Don't remove the free package yet: fix the item above first.") });
             if (dllsGone) _preflight.Add(new Check { Ok = true, Label = "Free package DLLs are removed." });
 
             // 4. Paid source present: resolve every map type to its source script's meta GUID.
@@ -163,14 +170,160 @@ namespace AudioSystem.UpdateToPaid.Editor
             bool sourceOk = mapped > 0 && typeToGuid.ContainsKey("AudioSystem.AudioManager");
             _preflight.Add(new Check { Ok = sourceOk, Label = sourceOk
                 ? $"Paid source scripts resolved: {mapped} type identities mapped."
-                : "Full version's source scripts not found (AudioSystem.AudioManager unresolvable). Import the full version and let it compile, then re-run." });
-            if (_unmatched.Count > 0)
+                : SourceProblem() });
+            // Without the full version nothing matches, so the count would only alarm.
+            if (sourceOk && _unmatched.Count > 0)
                 _preflight.Add(new Check { Ok = true, Label = $"⚠ {_unmatched.Count} map type(s) have no source counterpart — they will be REPORTED, never rewritten (F3). See dry run." });
             if (_duplicates.Count > 0)
                 _preflight.Add(new Check { Ok = true, Label = $"⚠ {_duplicates.Count} type name(s) matched MULTIPLE source scripts — excluded from rewrite (F3): {string.Join(", ", _duplicates)}" });
 
-            _preflightOk = mapOk && textMode && dllsGone && sourceOk;
+            _preflightOk = mapOk && textOk && dllsGone && sourceOk;
             _preflightRan = true;
+        }
+
+        // ---- Check 2: files the rewrite can't read ---------------------------------------------
+
+        // Files saved in binary that point at the free DLLs. Others Unity always keeps in binary (terrain,
+        // baked lighting) don't point at them, so they don't count.
+        private static List<string> FindBinaryUsers(UpgradeMapGenerator.UpgradeMap map)
+        {
+            var ids = new List<byte[]>();
+            foreach (var d in map.dlls) ids.Add(BinaryGuid(d.guid));
+
+            var found = new List<string>();
+            var files = CandidateFiles();
+            try
+            {
+                for (int i = 0; i < files.Count; i++)
+                {
+                    if (i % 100 == 0) EditorUtility.DisplayProgressBar("Upgrade From Free — preflight", files[i], (float)i / files.Count);
+                    if (IsTextAsset(files[i])) continue;
+                    byte[] bytes = File.ReadAllBytes(files[i]);
+                    foreach (var id in ids)
+                        if (bytes.AsSpan().IndexOf(id) >= 0) { found.Add(ToRelative(files[i])); break; }
+                }
+            }
+            finally { EditorUtility.ClearProgressBar(); }
+            return found;
+        }
+
+        // Unity's text assets start with "%YAML".
+        private static bool IsTextAsset(string path)
+        {
+            using var fs = File.OpenRead(path);
+            var head = new byte[8];
+            int n = fs.Read(head, 0, head.Length);
+            return Encoding.ASCII.GetString(head, 0, n).Contains("%YAML");
+        }
+
+        // A binary asset holds a guid as 16 bytes, each with its two hex digits swapped ("18" is 0x81).
+        private static byte[] BinaryGuid(string guid)
+        {
+            var bytes = new byte[16];
+            for (int i = 0; i < 16; i++)
+                bytes[i] = (byte)(Convert.ToInt32(guid.Substring(i * 2 + 1, 1), 16) << 4 | Convert.ToInt32(guid.Substring(i * 2, 1), 16));
+            return bytes;
+        }
+
+        private static string BinaryProblem(List<string> files, bool freeGone)
+        {
+            const string toText = "Edit ▸ Project Settings ▸ Editor ▸ Asset Serialization ▸ Mode = Force Text (if it says that already, choose Mixed, then Force Text again)";
+            return $"{files.Count} file(s) that use Pepper are saved in binary, and this tool can only read text. " +
+                (freeGone
+                    ? "Unity can only convert all of them while the free version is installed, so DON'T switch to Force Text now. Nothing is lost:\n" +
+                      "1. If the full version is in the project, delete its folder.\n" +
+                      "2. Install the free version again.\n" +
+                      $"3. {toText}.\n" +
+                      "4. Run Preflight. When this line is ✓, remove free, import full and carry on."
+                    : $"Do this now, BEFORE you remove the free version: {toText}. Then run Preflight again.") +
+                "\n" + ListFiles(files);
+        }
+
+        private static string ListFiles(List<string> files)
+        {
+            const int max = 10;
+            string list = "  " + string.Join("\n  ", files.GetRange(0, Math.Min(max, files.Count)));
+            return files.Count > max ? $"{list}\n  and {files.Count - max} more" : list;
+        }
+
+        // ---- Check 4: why the full version's scripts can't be found ----------------------------
+
+        [Serializable] private sealed class AsmdefJson { public string[] references = null; public string[] precompiledReferences = null; }
+
+        private static string SourceProblem()
+        {
+            string runtime = CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("SFXSystem.Runtime");
+            if (string.IsNullOrEmpty(runtime))
+                return "The full version isn't in the project yet. Import it once free is removed, wait for Unity to finish compiling, then run Preflight again.";
+            if (EditorApplication.isCompiling)
+                return "Unity is still compiling the full version. Wait for it to finish, then run Preflight again.";
+
+            // One script that doesn't compile, anywhere in the project, keeps Unity from loading any new code.
+            string label = "The full version is in the project, but Unity can't load it until every script compiles. Fix the errors in the Console, then run Preflight again.";
+            var asmdefs = AsmdefsToFix(runtime);
+            if (asmdefs.Count > 0)
+                label += "\nThese assembly definitions of yours use Pepper. Free's DLLs were added to them automatically; the full version has to be added by hand. " +
+                         "Select each one, change it as below under Assembly Definition References, and click Apply:\n  " + string.Join("\n  ", asmdefs);
+            return label;
+        }
+
+        // The user's own asmdefs whose code uses Pepper without referencing the full version's assemblies.
+        private static List<string> AsmdefsToFix(string runtimeAsmdef)
+        {
+            var result = new List<string>();
+            string editorAsmdef = CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("SFXSystem.Editor");
+            string fullRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(runtimeAsmdef) ?? ".", "..")) + Path.DirectorySeparatorChar;
+            foreach (string asmdef in CandidateFiles(".asmdef"))
+            {
+                string dir = Path.GetDirectoryName(Path.GetFullPath(asmdef));
+                if (dir == null || (dir + Path.DirectorySeparatorChar).StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase)) continue;
+
+                AsmdefJson json;
+                try { json = JsonUtility.FromJson<AsmdefJson>(File.ReadAllText(asmdef)); }
+                catch (ArgumentException) { continue; } // broken JSON: Unity's own error names the file
+                if (json == null) continue;
+
+                UsesPepper(dir, out bool runtimeCode, out bool editorCode);
+                var add = new List<string>();
+                if (runtimeCode && !References(json, "SFXSystem.Runtime", runtimeAsmdef)) add.Add("SFXSystem.Runtime");
+                if (editorCode && !References(json, "SFXSystem.Editor", editorAsmdef)) add.Add("SFXSystem.Editor");
+                if (add.Count == 0) continue;
+
+                bool listsDll = json.precompiledReferences != null && Array.Exists(json.precompiledReferences, r => r.StartsWith("SFXSystem.", StringComparison.Ordinal));
+                result.Add($"{ToRelative(asmdef)}: add {string.Join(" and ", add)}" +
+                           (listsDll ? ", and take the SFXSystem DLLs off Assembly References" : ""));
+            }
+            return result;
+        }
+
+        private static bool References(AsmdefJson json, string assembly, string asmdefPath)
+        {
+            if (json.references == null) return false;
+            string byGuid = "GUID:" + AssetDatabase.AssetPathToGUID(asmdefPath);
+            return Array.Exists(json.references, r => r == assembly || r.Equals(byGuid, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static readonly Regex RuntimeUse = new Regex(@"\busing\s+(static\s+)?AudioSystem\b|\bAudioSystem\.", RegexOptions.Compiled);
+        private static readonly Regex EditorUse = new Regex(@"\bAudioSystemEditor\b", RegexOptions.Compiled);
+
+        // Reads the scripts in this asmdef's folder, leaving out folders with an asmdef (or asmref) of their own.
+        private static void UsesPepper(string dir, out bool runtimeCode, out bool editorCode)
+        {
+            runtimeCode = editorCode = false;
+            var folders = new Stack<string>();
+            folders.Push(dir);
+            while (folders.Count > 0 && !(runtimeCode && editorCode))
+            {
+                string folder = folders.Pop();
+                foreach (string f in Directory.GetFiles(folder, "*.cs"))
+                {
+                    string code = File.ReadAllText(f);
+                    runtimeCode |= RuntimeUse.IsMatch(code);
+                    editorCode |= EditorUse.IsMatch(code);
+                }
+                foreach (string sub in Directory.GetDirectories(folder))
+                    if (Directory.GetFiles(sub, "*.asmdef").Length == 0 && Directory.GetFiles(sub, "*.asmref").Length == 0) folders.Push(sub);
+            }
         }
 
         // FullName → source .cs meta GUID, restricted to the paid assemblies named in the map.
@@ -184,6 +337,7 @@ namespace AudioSystem.UpdateToPaid.Editor
             foreach (string guid in AssetDatabase.FindAssets("t:MonoScript"))
             {
                 string p = AssetDatabase.GUIDToAssetPath(guid);
+                if (!p.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)) continue; // free's DLLs hold the same types
                 var script = AssetDatabase.LoadAssetAtPath<MonoScript>(p);
                 var cls = script != null ? script.GetClass() : null;
                 if (cls == null) continue;
@@ -331,11 +485,18 @@ namespace AudioSystem.UpdateToPaid.Editor
             }
             finally { EditorUtility.ClearProgressBar(); }
 
-            _verifyResult = survivors == 0
-                ? "✓ Verified: no references to the free DLLs remain. Migration complete."
-                : $"✗ {survivors} reference(s) still point at the free DLLs" +
+            // The rewrite passes over binary files, so they have to be looked for on their own.
+            var binary = FindBinaryUsers(_map);
+            var problems = new List<string>();
+            if (survivors > 0)
+                problems.Add($"✗ {survivors} reference(s) still point at the free DLLs" +
                   (_totalUnknownIds > 0 ? " (expected if types were reported as unmatched — those are left for manual review)" : "") +
-                  ":\n  " + string.Join("\n  ", where);
+                  ":\n  " + string.Join("\n  ", where));
+            if (binary.Count > 0)
+                problems.Add("✗ " + BinaryProblem(binary, freeGone: true));
+            _verifyResult = problems.Count == 0
+                ? "✓ Verified: no references to the free DLLs remain. Migration complete."
+                : string.Join("\n", problems);
         }
 
         // =========================================================================================
@@ -389,7 +550,8 @@ namespace AudioSystem.UpdateToPaid.Editor
             EditorGUILayout.HelpBox(
                 "Restores your audio assets after switching from the FREE package (compiled DLLs) to the " +
                 "FULL version (source). Order: Preflight → Dry Run → Apply → Verify. Nothing is " +
-                "written until Apply, and Apply zips every file it touches into Backups/ first.",
+                "written until Apply, and Apply zips every file it touches into Backups/ first.\n" +
+                "Run Preflight once BEFORE you remove the free version: files saved in binary can only be fixed while it's installed.",
                 MessageType.Info);
 
             // ---- 1. Preflight ----

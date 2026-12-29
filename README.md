@@ -16,7 +16,7 @@ there to finish the job. Neither free nor full contains it. It's editor-only and
 ## Which free versions it works from
 
 **Free 3.0.0 or later: everything comes across.** Every script a project can save (in an asset, a scene or a prefab)
-is in this package's map, so the dry run should report nothing unmatched.
+is in this package's map.
 
 **Free 2.x: almost everything.** A few things free had then and no longer has stay missing, and the dry run reports
 them as unmatched:
@@ -29,18 +29,21 @@ Updating free to the latest version first doesn't change this.
 
 ---
 
-## The one rule
+## The two rules
 
-> ⚠️ **While your assets show "Missing (Mono Script)", do NOT save them.**
-> A missing reference is fully recoverable **until the asset is saved in that state**: saving strips it for good.
-> Don't edit audio assets, don't Ctrl+S scenes, and say no to any "save scene?" prompt. Just follow the steps.
+> ⚠️ **1. Have a full copy of your project before you start:** a version control commit, or a copy of the whole project
+> folder. The tool zips the files it changes, but that isn't a backup of your project.
+
+> ⚠️ **2. While your assets show "Missing (Mono Script)", do NOT save them, and don't change project settings.**
+> Your data is still in the files, and the tool needs them as they were. Don't edit audio assets, don't Ctrl+S scenes, and
+> say no to any "save scene?" prompt. Just follow the steps.
 
 ---
 
 ## Steps
 
-**0. Back up.** Commit to version control, or copy the project folder. (The tool also zips every file it changes into
-`Backups/` before writing, but back up anyway.) Have the full version downloaded from the Unity Asset Store.
+**0. Back up.** Commit to version control. **No version control? Close Unity and copy the whole project folder somewhere
+else.** Don't skip this. Have the full version downloaded from the Unity Asset Store.
 
 **1. Install this package**, while free is still installed:
 `Window ▸ Package Manager ▸ + ▸ Install package from git URL`, and paste
@@ -52,40 +55,57 @@ https://github.com/IamAmirPepper/Pepper.SFX_Upgrade.git
 A dialog says the free version is in the project and lists these steps. That's this package; click **Later** and
 carry on.
 
-**2. Remove the free package.**
+**2. Run Preflight now, BEFORE you remove free.** Open `Window ▸ PepperSFX ▸ Setup ▸ Upgrade From Free` and click **Run
+Preflight**. One line matters here: *"Every file that uses Pepper is saved as text"* must be **✓**.
+   - **If it's ✗, fix it now, while free is still installed:** set `Edit ▸ Project Settings ▸ Editor ▸ Asset
+     Serialization ▸ Mode` to **Force Text**. If it says that already, choose Mixed, then Force Text again. Run Preflight
+     again.
+   - **Don't go on until it's ✓.** Once free is gone, Unity can't convert your prefabs to text any more, and the tool can't
+     read them.
+   - The lines about the free DLLs and the full version are ✗ for now. That's right: they're the next two steps.
+
+**3. Remove the free package.**
 `Window ▸ Package Manager ▸ In Project ▸ Pepper's SFX System ▸ Remove`.
-Your audio assets now show *Missing (Mono Script)*. **Expected.** Remember the rule above.
+Your audio assets now show *Missing (Mono Script)*, and if your own scripts use Pepper, the Console shows errors in them.
+**Both are expected.** Remember rule 2.
 
-**3. Import the full version** from the Asset Store (`Window ▸ Package Manager ▸ My Assets ▸ Pepper.SFX ▸ Download ▸
-Import`). If you import it *before* removing free, the Console shows "assembly already exists" errors: they go away
-after step 2.
+**4. Import the full version** from the Asset Store (`Window ▸ Package Manager ▸ My Assets ▸ Pepper.SFX ▸ Download ▸
+Import`), and wait for Unity to finish compiling. The errors in your scripts go away.
+   - **Never import it before removing free.** Some of its files (the icons and the reverb plugin) can't be copied in while
+     free holds the same ones, so they're left out. If you did, remove free, then import the full version again.
+   - **If your scripts are in assembly definitions of your own,** their errors stay. Free's DLLs were added to them
+     automatically; the full version has to be added by hand. Select each of those assembly definitions, add
+     **SFXSystem.Runtime** under *Assembly Definition References* (and **SFXSystem.Editor** if its code uses
+     `AudioSystemEditor`), and click Apply. Preflight lists the ones to change.
 
-**4. Open the window:** `Window ▸ PepperSFX ▸ Setup ▸ Upgrade From Free`.
-
-**5. Run Preflight.** Every check must pass:
+**5. Run Preflight again,** in the same window. Now every check must pass:
    - *UpgradeMap.json loaded*: it comes with this package. The line names the free version it was made from.
-   - *Force Text serialization*: Unity's default. If flagged, set `Edit ▸ Project Settings ▸ Editor ▸ Asset
-     Serialization` to Force Text and run it again.
-   - *Free DLLs removed*: if flagged, finish step 2.
-   - *Source scripts resolved*: if flagged, the full version isn't imported or hasn't compiled yet.
+   - *Every file that uses Pepper is saved as text*: if it's ✗ now, **don't switch to Force Text**. Free has to come back
+     first; see Troubleshooting.
+   - *Free package DLLs are removed*: if flagged, finish step 3.
+   - *Paid source scripts resolved*: if flagged, the line says why: the full version isn't in the project, Unity is still
+     compiling, or a script doesn't compile.
+   - Lines with ⚠ don't stop you. Two are normal: `AudioEmitterEditor` has no source counterpart, and `AudioAudition` matched
+     more than one script. Neither is ever saved in a project.
 
 **6. Scan Project (Dry Run).** Nothing is written. Read the report:
    - The file and reference counts should look right for the size of your project.
-   - *"Unmatched types"* are classes that were in free but aren't in this full version. They're reported and left
-     alone, never guessed at.
-   - *"Already-stripped references"* means an asset was saved while missing (the rule above). The tool can't recover
-     those: restore that asset from your backup or version control and run it again.
+   - *"Unmatched map types"* are classes that were in free but have no script of their own in the full version. They're
+     reported and left alone, never guessed at. `AudioEmitterEditor` is always there; it's harmless.
+   - *"Already-stripped references"* are script references that are empty, so nobody can tell what they pointed at. Some
+     Unity files always have a few (URP's `DefaultVolumeProfile`, for example). If one of your audio assets still shows a
+     missing script at the end, restore that file from your backup and run the tool again.
 
-**7. Apply.** Type `UPGRADE`, click Apply, confirm. The originals are zipped to
+**7. Apply.** Type `UPGRADE`, click Apply, confirm. The files it changes are zipped to
 `<project>/Backups/UpgradeFromFree_<date>.zip` first.
 
-**8. Verify.** Click Verify. You want *"✓ no references to the free DLLs remain."*
+**8. Verify.** Click Verify. You want *"✓ Verified: no references to the free DLLs remain."*
 
 **9. Reopen your scene** (`File ▸ Open Scene`) so the editor reloads the fixed references, then **press Play**.
 Everything you made in free (events, containers, buses, zones, prefabs) works as before.
 
 **10. Remove this package** (`Window ▸ Package Manager ▸ In Project ▸ Pepper.SFX Upgrade From Free ▸ Remove`). It's
-only needed once. Keep the zip in `Backups/` until you're happy.
+only needed once. Keep your backup and the zip in `Backups/` until you're happy.
 
 ---
 
@@ -93,13 +113,17 @@ only needed once. Keep the zip in `Backups/` until you're happy.
 
 | Problem | Fix |
 |---|---|
+| Preflight: *files that use Pepper are saved in binary*, and **free is already gone** | Nothing is lost, but don't switch to Force Text yet: with free gone, Unity leaves your prefabs in binary. 1. If the full version is in the project, delete its folder. 2. Install free again. 3. Set Asset Serialization to Mixed, then to Force Text. 4. Run Preflight; when the line is ✓, go on from step 3. |
+| You switched to Force Text after removing free (older versions of this guide said to) | The same fix as above. It works even if you already ran Apply. |
 | Preflight: *UpgradeMap.json not found* | This package didn't install completely. Remove it and install it again (step 1). |
 | Preflight: *Free DLL still present* | The free package is still installed. Remove it in the Package Manager; deleting its files by hand isn't the same. |
-| Preflight: *source scripts not found* | Import the full version (step 3) and wait for Unity to finish compiling. |
-| Dry run finds 0 references but my assets are missing scripts | Either the missing scripts belong to something else, or the assets were saved while missing (see the *stripped* count). Restore them from your backup and run it again. |
-| Report: *your asmdef references the free DLLs* | One of your own assembly definitions lists the DLL under `precompiledReferences`. Change it to an assembly-definition reference yourself: the tool never edits your code. |
-| Something sounds wrong after upgrading | Restore the zip from `Backups/` (or revert in version control) and get in touch with the window's report and the Console log. |
-| I need to undo everything | Unzip `Backups/UpgradeFromFree_<date>.zip` over the project folder, remove the full version and reinstall free. |
+| Preflight: *the full version isn't in the project yet* | Import it (step 4) and wait for Unity to finish compiling. |
+| Preflight: *Unity can't load it until every script compiles* | Fix the errors in the Console. If the line lists assembly definitions of yours, add the full version to them (step 4). |
+| The full version's icons are missing, or its convolution reverb doesn't work | It was imported while free was still installed. Import it again. |
+| Dry run finds 0 references but my assets are missing scripts | Either the missing scripts belong to something else, or the assets were saved while missing. Restore them from your backup and run it again. |
+| Report: *your asmdef references the free DLLs* | One of your own assembly definitions lists the DLL under `precompiledReferences`. Change it to an assembly-definition reference yourself (step 4): the tool never edits your code. |
+| Something sounds wrong after upgrading | Restore your backup and get in touch with the window's report and the Console log. |
+| I need to undo everything | Go back to your backup from step 0. Without one: unzip `Backups/UpgradeFromFree_<date>.zip` over the project folder, remove the full version and reinstall free. |
 
 **Safe to run again:** after a successful upgrade, Dry Run and Apply simply find nothing to do.
 

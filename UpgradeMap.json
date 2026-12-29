@@ -1,6 +1,6 @@
 {
-    "version": "3.1.2",
-    "generatedUtc": "2026-11-18 08:27:59Z",
+    "version": "3.1.3",
+    "generatedUtc": "2026-12-29 15:35:33Z",
     "dlls": [
         {
             "assembly": "SFXSystem.Runtime",
@@ -121,6 +121,10 @@
                 {
                     "fileId": -689363452,
                     "type": "AudioSystem.SwitchContainer"
+                },
+                {
+                    "fileId": 2108336140,
+                    "type": "AudioSystem.VolumeModulationFilter"
                 }
             ]
         },

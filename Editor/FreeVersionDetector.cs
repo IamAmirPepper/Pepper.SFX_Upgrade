@@ -50,12 +50,14 @@ namespace AudioSystem.UpdateToPaid.Editor
                 "The FREE package's compiled DLLs are in this project:\n\n" +
                 $"    {foundPath}\n\n" +
                 "Free and full can't be in one project (same assembly names). To move to full:\n\n" +
-                "1.  Back up your project, and have the full version downloaded.\n" +
-                "2.  Remove the free package (Package Manager). Your audio assets will show\n" +
+                "1.  Back up: commit to version control, or copy the whole project folder.\n" +
+                "2.  BEFORE you remove free: open  Window ▸ PepperSFX ▸ Setup ▸ Upgrade From Free\n" +
+                "     and run Preflight. \"Every file that uses Pepper is saved as text\" must be ✓.\n" +
+                "3.  Remove the free package (Package Manager). Your audio assets will show\n" +
                 "     'Missing (Mono Script)': that's EXPECTED and recoverable.\n" +
-                "3.  Do NOT save scenes or assets in that state.\n" +
-                "4.  Import the full version.\n" +
-                "5.  Run  Window ▸ PepperSFX ▸ Setup ▸ Upgrade From Free  to restore every reference.",
+                "4.  Do NOT save scenes or assets in that state.\n" +
+                "5.  Import the full version.\n" +
+                "6.  Run the Upgrade From Free window again to restore every reference.",
                 "Open Upgrade Window", "Later", "Don't ask again (this project)");
 
             if (choice == 0) UpgradeFromFreeWindow.Open();
