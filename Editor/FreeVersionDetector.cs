@@ -52,7 +52,7 @@ namespace AudioSystem.UpdateToPaid.Editor
                 "Free and full can't be in one project (same assembly names). To move to full:\n\n" +
                 "1.  Back up: commit to version control, or copy the whole project folder.\n" +
                 "2.  BEFORE you remove free: open  Window ▸ PepperSFX ▸ Setup ▸ Upgrade From Free\n" +
-                "     and run Preflight. \"Every file that uses Pepper is saved as text\" must be ✓.\n" +
+                "     and run Preflight. It says when you're ready to remove free.\n" +
                 "3.  Remove the free package (Package Manager). Your audio assets will show\n" +
                 "     'Missing (Mono Script)': that's EXPECTED and recoverable.\n" +
                 "4.  Do NOT save scenes or assets in that state.\n" +

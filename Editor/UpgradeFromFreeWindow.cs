@@ -30,9 +30,12 @@ namespace AudioSystem.UpdateToPaid.Editor
     {
         private const string ConfirmToken = "UPGRADE";
 
+        // Unity keeps an open window's plain fields through a script reload, but not the lists below. Removing free
+        // and importing full both reload, so results must go with their lists: every result is [NonSerialized].
+
         // ---- Map / resolution state ------------------------------------------------------------
-        private UpgradeMapGenerator.UpgradeMap _map;
-        private string _mapPath, _mapError;
+        [NonSerialized] private UpgradeMapGenerator.UpgradeMap _map;
+        [NonSerialized] private string _mapPath, _mapError;
 
         // One rewrite unit per shipped DLL: its guid-anchored regex + fileId → source-script guid.
         private sealed class DllRewrite
@@ -48,23 +51,26 @@ namespace AudioSystem.UpdateToPaid.Editor
         private readonly List<string> _duplicates = new List<string>();  // same FullName on two source scripts
 
         // ---- Preflight state -------------------------------------------------------------------
-        private struct Check { public bool Ok; public string Label; }
+        // Next: a step the user hasn't come to yet, which isn't an error.
+        private enum CheckState { Ok, Next, Problem }
+        private struct Check { public CheckState State; public string Label; }
         private readonly List<Check> _preflight = new List<Check>();
-        private bool _preflightRan, _preflightOk;
+        [NonSerialized] private bool _preflightRan, _preflightOk;
+        [NonSerialized] private string _whatNow; // under the checks: what to do next
 
         // ---- Scan / apply state ----------------------------------------------------------------
         private sealed class FileHit { public string Path; public int Rewrites; public int UnknownIds; }
         private readonly List<FileHit> _hits = new List<FileHit>();
         private readonly List<string> _asmdefUsers = new List<string>(); // F5: user asmdefs on the DLLs
-        private int _totalUnknownIds, _strippedRefs, _filesScanned;
-        private bool _dryRunDone, _applied, _scanCancelled;
-        private string _currentFile;
+        [NonSerialized] private int _totalUnknownIds, _strippedRefs, _filesScanned;
+        [NonSerialized] private bool _dryRunDone, _applied, _scanCancelled;
+        [NonSerialized] private string _currentFile;
 
         // GUI counts are ALWAYS derived from the hit list of the same pass, so the report can
         // never show contradictory numbers (e.g. "6 references in 0 files") after a partial pass.
         private int HitRewriteTotal { get { int n = 0; foreach (var h in _hits) n += h.Rewrites; return n; } }
-        private string _confirmText = "";
-        private string _backupZip, _applyError, _verifyResult;
+        [NonSerialized] private string _confirmText = "";
+        [NonSerialized] private string _backupZip, _applyError, _verifyResult;
         private Vector2 _scroll;
 
         [MenuItem("Window/PepperSFX/Setup/Upgrade From Free", priority = 1047)]
@@ -104,19 +110,21 @@ namespace AudioSystem.UpdateToPaid.Editor
         //  Step 1 — Preflight (PLAN §3.1)
         // =========================================================================================
 
+        private void Add(CheckState state, string label) => _preflight.Add(new Check { State = state, Label = label });
+
         private void RunPreflight()
         {
-            _preflight.Clear();
+            _preflight.Clear(); _whatNow = null;
             _rewrites.Clear(); _unmatched.Clear(); _duplicates.Clear();
             _dryRunDone = _applied = false; _hits.Clear(); _asmdefUsers.Clear();
             _verifyResult = null; _applyError = null;
 
             // 1. Map present + parseable.
             bool mapOk = TryLoadMap(out _map, out _mapPath, out _mapError);
-            _preflight.Add(new Check { Ok = mapOk, Label = mapOk
-                ? $"UpgradeMap.json loaded (free v{_map.version}, {_map.dlls.Count} DLLs) — {_mapPath}"
-                : $"UpgradeMap.json: {_mapError}" });
-            if (!mapOk) { _preflightRan = true; _preflightOk = false; return; }
+            Add(mapOk ? CheckState.Ok : CheckState.Problem, mapOk
+                ? $"UpgradeMap.json loaded (made from free {_map.version})."
+                : $"UpgradeMap.json: {_mapError}");
+            if (!mapOk) { _preflightRan = true; _preflightOk = false; _whatNow = FixProblems; return; }
 
             // Which free DLLs are still here. Worked out first: the advice in check 2 depends on it.
             var dllsPresent = new List<string>();
@@ -135,16 +143,23 @@ namespace AudioSystem.UpdateToPaid.Editor
             // missing, so switching to Force Text after free is gone leaves prefabs in binary with the setting right.
             var binary = FindBinaryUsers(_map);
             bool textOk = binary.Count == 0;
-            _preflight.Add(new Check { Ok = textOk, Label = textOk
+            Add(textOk ? CheckState.Ok : CheckState.Problem, textOk
                 ? "Every file that uses Pepper is saved as text."
-                : BinaryProblem(binary, dllsGone) });
+                : BinaryProblem(binary, dllsGone));
 
-            // 3. Free DLLs must be gone (identical assembly names cannot coexist with the source).
-            foreach (string p in dllsPresent)
-                _preflight.Add(new Check { Ok = false, Label = $"Free DLL still present: '{p}'. " + (textOk
-                    ? "Remove the free package."
-                    : "Don't remove the free package yet: fix the item above first.") });
-            if (dllsGone) _preflight.Add(new Check { Ok = true, Label = "Free package DLLs are removed." });
+            // 3. Free DLLs must be gone (identical assembly names cannot coexist with the source). Until the user gets
+            // there, that's the next step and not an error: Preflight is meant to be run while free is installed.
+            string fullAsmdef = CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("SFXSystem.Runtime");
+            bool fullIsIn = !string.IsNullOrEmpty(fullAsmdef);
+            if (dllsGone)
+                Add(CheckState.Ok, "The free version is removed.");
+            else if (fullIsIn)
+                Add(CheckState.Problem, $"The full version was imported while the free version was still here ({dllsPresent[0]}), so some of its files were left out. " +
+                    "Remove the free version, then import the full version again.");
+            else if (!textOk)
+                Add(CheckState.Next, "The free version is still installed. Keep it until the line above is fixed.");
+            else
+                Add(CheckState.Next, $"The free version is still installed ({dllsPresent[0]}). Removing it is your next step.");
 
             // 4. Paid source present: resolve every map type to its source script's meta GUID.
             var typeToGuid = BuildSourceTypeIndex(_map);
@@ -162,24 +177,49 @@ namespace AudioSystem.UpdateToPaid.Editor
                 foreach (var t in dll.types)
                 {
                     if (typeToGuid.TryGetValue(t.type, out string srcGuid)) { rw.IdToSourceGuid[t.fileId] = srcGuid; rw.MappedTypes++; }
-                    else { rw.UnmatchedTypes++; _unmatched.Add($"{t.type}  ({dll.assembly})"); }
+                    else { rw.UnmatchedTypes++; if (t.type != InspectorWithoutScript) _unmatched.Add(t.type); }
                 }
                 _rewrites.Add(rw);
             }
             int mapped = 0; foreach (var r in _rewrites) mapped += r.MappedTypes;
             bool sourceOk = mapped > 0 && typeToGuid.ContainsKey("AudioSystem.AudioManager");
-            _preflight.Add(new Check { Ok = sourceOk, Label = sourceOk
-                ? $"Paid source scripts resolved: {mapped} type identities mapped."
-                : SourceProblem() });
+            bool compiling = dllsGone && !sourceOk && EditorApplication.isCompiling;
+            if (sourceOk)
+                Add(CheckState.Ok, $"The full version is in the project ({mapped} script types matched).");
+            else if (compiling)
+                Add(CheckState.Next, "Unity is still compiling.");
+            else if (!fullIsIn)
+                Add(CheckState.Next, dllsGone
+                    ? "The full version isn't in the project yet. Importing it is your next step."
+                    : "The full version isn't in the project yet. It comes after you remove the free version.");
+            else if (dllsGone) // with both in the project, check 3 says what to do
+                Add(CheckState.Problem, SourceProblem(fullAsmdef));
+
             // Without the full version nothing matches, so the count would only alarm.
             if (sourceOk && _unmatched.Count > 0)
-                _preflight.Add(new Check { Ok = true, Label = $"⚠ {_unmatched.Count} map type(s) have no source counterpart — they will be REPORTED, never rewritten (F3). See dry run." });
+                Add(CheckState.Ok, $"⚠ {_unmatched.Count} type(s) from the free version have no script of their own in the full version. The scan reports any file that uses them, and leaves it alone: {string.Join(", ", _unmatched)}");
             if (_duplicates.Count > 0)
-                _preflight.Add(new Check { Ok = true, Label = $"⚠ {_duplicates.Count} type name(s) matched MULTIPLE source scripts — excluded from rewrite (F3): {string.Join(", ", _duplicates)}" });
+                Add(CheckState.Ok, $"⚠ {_duplicates.Count} type(s) are in more than one of the full version's scripts. The scan reports any file that uses them, and leaves it alone: {string.Join(", ", _duplicates)}");
 
             _preflightOk = mapOk && textOk && dllsGone && sourceOk;
             _preflightRan = true;
+
+            if (_preflightOk) _whatNow = "✓ Everything is in place. Go on to 2 and click Scan Project.";
+            else if (_preflight.Exists(c => c.State == CheckState.Problem)) _whatNow = FixProblems;
+            else if (compiling) _whatNow = "Wait for Unity to finish compiling, then run Preflight again.";
+            else if (dllsGone) _whatNow = "Next: import the full version, wait for Unity to finish compiling, then run Preflight again.\n" + DontSave;
+            else _whatNow =
+                "✓ Ready: you can remove the free version now. The lines marked ▸ are your next steps, not errors.\n" +
+                "1. Check that you have a backup: a commit, or a copy of the whole project folder.\n" +
+                "2. Remove the free version: Window ▸ Package Manager ▸ In Project ▸ Pepper's SFX System ▸ Remove.\n" +
+                "3. Import the full version, and wait for Unity to finish compiling.\n" +
+                "4. Come back here and run Preflight again.\n" + DontSave;
         }
+
+        private const string FixProblems = "Fix what's marked ✗, then run Preflight again.";
+        private const string DontSave =
+            "Until Apply is done, your audio assets show \"Missing (Mono Script)\" and your own scripts may show errors. " +
+            "Both are expected. Don't save scenes or assets while they do.";
 
         // ---- Check 2: files the rewrite can't read ---------------------------------------------
 
@@ -250,14 +290,8 @@ namespace AudioSystem.UpdateToPaid.Editor
 
         [Serializable] private sealed class AsmdefJson { public string[] references = null; public string[] precompiledReferences = null; }
 
-        private static string SourceProblem()
+        private static string SourceProblem(string runtime)
         {
-            string runtime = CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("SFXSystem.Runtime");
-            if (string.IsNullOrEmpty(runtime))
-                return "The full version isn't in the project yet. Import it once free is removed, wait for Unity to finish compiling, then run Preflight again.";
-            if (EditorApplication.isCompiling)
-                return "Unity is still compiling the full version. Wait for it to finish, then run Preflight again.";
-
             // One script that doesn't compile, anywhere in the project, keeps Unity from loading any new code.
             string label = "The full version is in the project, but Unity can't load it until every script compiles. Fix the errors in the Console, then run Preflight again.";
             var asmdefs = AsmdefsToFix(runtime);
@@ -330,7 +364,12 @@ namespace AudioSystem.UpdateToPaid.Editor
         private Dictionary<string, string> BuildSourceTypeIndex(UpgradeMapGenerator.UpgradeMap map)
         {
             var allowed = new HashSet<string>();
-            foreach (var d in map.dlls) allowed.Add(d.assembly);
+            var inMap = new HashSet<string>();
+            foreach (var d in map.dlls)
+            {
+                allowed.Add(d.assembly);
+                foreach (var t in d.types) inMap.Add(t.type);
+            }
 
             var index = new Dictionary<string, string>();
             var dupes = new HashSet<string>();
@@ -348,9 +387,14 @@ namespace AudioSystem.UpdateToPaid.Editor
                 index[full] = guid;
             }
             // A duplicated name is ambiguous → conservative: exclude entirely (F3-style: never guess).
-            foreach (var d in dupes) { index.Remove(d); _duplicates.Add(d); }
+            // Only the ones in the map can be in a user's files, so only those are worth a line.
+            foreach (var d in dupes) { index.Remove(d); if (inMap.Contains(d)) _duplicates.Add(d); }
             return index;
         }
+
+        // Shares its file with another class in the full version, so it never matches. An inspector is never saved in a
+        // project, so there's nothing to tell the user; the scan would still report a file that pointed at it.
+        private const string InspectorWithoutScript = "AudioSystemEditor.Parameters.AudioEmitterEditor";
 
         // =========================================================================================
         //  Step 2/3 — Scan (dry run) and Apply share one pass (PLAN §3.2–3.3)
@@ -548,10 +592,9 @@ namespace AudioSystem.UpdateToPaid.Editor
             _scroll = EditorGUILayout.BeginScrollView(_scroll);
 
             EditorGUILayout.HelpBox(
-                "Restores your audio assets after switching from the FREE package (compiled DLLs) to the " +
-                "FULL version (source). Order: Preflight → Dry Run → Apply → Verify. Nothing is " +
-                "written until Apply, and Apply zips every file it touches into Backups/ first.\n" +
-                "Run Preflight once BEFORE you remove the free version: files saved in binary can only be fixed while it's installed.",
+                "Moves a project from the free version to the full one without losing what you made.\n" +
+                "Run Preflight first, while the free version is still installed: it says when you can remove it, and what comes next. " +
+                "Nothing is written until Apply, which zips every file it changes into Backups/ first.",
                 MessageType.Info);
 
             // ---- 1. Preflight ----
@@ -561,9 +604,9 @@ namespace AudioSystem.UpdateToPaid.Editor
             if (_preflightRan)
             {
                 foreach (var c in _preflight)
-                    EditorGUILayout.HelpBox((c.Ok ? "✓  " : "✗  ") + c.Label, c.Ok ? MessageType.None : MessageType.Error);
-                if (!_preflightOk)
-                    EditorGUILayout.HelpBox("Fix the items above, then re-run Preflight.", MessageType.Warning);
+                    EditorGUILayout.HelpBox((c.State == CheckState.Ok ? "✓  " : c.State == CheckState.Next ? "▸  " : "✗  ") + c.Label,
+                                            c.State == CheckState.Problem ? MessageType.Error : MessageType.None);
+                EditorGUILayout.HelpBox(_whatNow, _whatNow == FixProblems ? MessageType.Warning : MessageType.Info);
             }
 
             // ---- 2. Dry run ----
@@ -580,14 +623,15 @@ namespace AudioSystem.UpdateToPaid.Editor
             {
                 EditorGUILayout.Space(6);
                 EditorGUILayout.LabelField("3 — Apply", EditorStyles.boldLabel);
-                EditorGUILayout.HelpBox(
-                    $"Will rewrite {HitRewriteTotal} reference(s) across {_hits.Count} file(s). A zip of the " +
-                    "originals is written to Backups/ first. Commit or back up your project before applying. " +
-                    $"Type {ConfirmToken} to enable the button.", MessageType.Warning);
+                if (_dryRunDone && !_applied && HitRewriteTotal > 0)
+                    EditorGUILayout.HelpBox(
+                        $"Will rewrite {HitRewriteTotal} reference(s) across {_hits.Count} file(s). A zip of the " +
+                        "originals is written to Backups/ first. Commit or back up your project before applying. " +
+                        $"Type {ConfirmToken} to enable the button.", MessageType.Warning);
                 _confirmText = EditorGUILayout.TextField("Confirmation", _confirmText);
                 using (new EditorGUI.DisabledScope(_confirmText != ConfirmToken))
                 {
-                    if (GUILayout.Button($"Apply — rewrite {HitRewriteTotal} reference(s)", GUILayout.Height(28)))
+                    if (GUILayout.Button(_dryRunDone && !_applied ? $"Apply — rewrite {HitRewriteTotal} reference(s)" : "Apply", GUILayout.Height(28)))
                         if (EditorUtility.DisplayDialog("Upgrade From Free",
                                 $"Rewrite {HitRewriteTotal} reference(s) in {_hits.Count} file(s)?\n\nOriginals are zipped to Backups/ first.",
                                 "Apply", "Cancel"))
@@ -621,10 +665,15 @@ namespace AudioSystem.UpdateToPaid.Editor
             if (_scanCancelled)
                 EditorGUILayout.HelpBox("Scan was CANCELLED — this report is partial. Re-run the dry run before applying.", MessageType.Warning);
             EditorGUILayout.HelpBox(
-                $"Scanned {_filesScanned} file(s): {HitRewriteTotal} rewritable reference(s) in {_hits.Count} file(s)." +
-                (_totalUnknownIds > 0 ? $"\n⚠ {_totalUnknownIds} reference(s) to types with no source counterpart — left untouched (F3)." : "") +
-                (_strippedRefs > 0 ? $"\n⚠ {_strippedRefs} already-stripped reference(s) (m_Script fileID 0) — an asset was re-saved while missing; not recoverable by this tool." : ""),
-                HitRewriteTotal > 0 ? MessageType.Info : MessageType.Warning);
+                (_applied
+                    ? $"Rewrote {HitRewriteTotal} reference(s) in {_hits.Count} file(s)."
+                    : _hits.Count == 0
+                        ? $"Scanned {_filesScanned} file(s). None of them points at the free version, so there's nothing to change. " +
+                          "If your audio assets still show missing scripts, see Troubleshooting in the guide."
+                        : $"Scanned {_filesScanned} file(s): {HitRewriteTotal} reference(s) to rewrite in {_hits.Count} file(s).") +
+                (_totalUnknownIds > 0 ? $"\n⚠ {_totalUnknownIds} reference(s) to types with no script of their own in the full version, left alone." : "") +
+                (_strippedRefs > 0 ? $"\n{_strippedRefs} script reference(s) are empty and were left alone. Some of Unity's own files always have a few, so this only matters if one of your audio assets still shows a missing script at the end." : ""),
+                _totalUnknownIds > 0 ? MessageType.Warning : MessageType.Info);
 
             foreach (var h in _hits)
                 EditorGUILayout.LabelField($"  {h.Path}   —   {h.Rewrites} rewrite(s)" + (h.UnknownIds > 0 ? $", {h.UnknownIds} unmatched" : ""),
@@ -632,7 +681,7 @@ namespace AudioSystem.UpdateToPaid.Editor
 
             if (_unmatched.Count > 0)
             {
-                EditorGUILayout.LabelField($"Unmatched map types ({_unmatched.Count}):", EditorStyles.miniBoldLabel);
+                EditorGUILayout.LabelField($"Types with no script of their own in the full version ({_unmatched.Count}):", EditorStyles.miniBoldLabel);
                 foreach (var t in _unmatched) EditorGUILayout.LabelField("  " + t, EditorStyles.miniLabel);
             }
             if (_asmdefUsers.Count > 0)

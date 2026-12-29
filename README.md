@@ -56,13 +56,13 @@ A dialog says the free version is in the project and lists these steps. That's t
 carry on.
 
 **2. Run Preflight now, BEFORE you remove free.** Open `Window ▸ PepperSFX ▸ Setup ▸ Upgrade From Free` and click **Run
-Preflight**. One line matters here: *"Every file that uses Pepper is saved as text"* must be **✓**.
-   - **If it's ✗, fix it now, while free is still installed:** set `Edit ▸ Project Settings ▸ Editor ▸ Asset
-     Serialization ▸ Mode` to **Force Text**. If it says that already, choose Mixed, then Force Text again. Run Preflight
-     again.
-   - **Don't go on until it's ✓.** Once free is gone, Unity can't convert your prefabs to text any more, and the tool can't
-     read them.
-   - The lines about the free DLLs and the full version are ✗ for now. That's right: they're the next two steps.
+Preflight**. You want the box under the checks to say **"✓ Ready: you can remove the free version now"**. Lines marked
+**▸** are steps you haven't come to yet, not errors.
+   - **If *"files that use Pepper are saved in binary"* is ✗, fix it now, while free is still installed:** set
+     `Edit ▸ Project Settings ▸ Editor ▸ Asset Serialization ▸ Mode` to **Force Text**. If it says that already, choose
+     Mixed, then Force Text again. Run Preflight again.
+   - **Don't go on until it says Ready.** Once free is gone, Unity can't convert your prefabs to text any more, and the tool
+     can't read them.
 
 **3. Remove the free package.**
 `Window ▸ Package Manager ▸ In Project ▸ Pepper's SFX System ▸ Remove`.
@@ -78,23 +78,22 @@ Import`), and wait for Unity to finish compiling. The errors in your scripts go 
      **SFXSystem.Runtime** under *Assembly Definition References* (and **SFXSystem.Editor** if its code uses
      `AudioSystemEditor`), and click Apply. Preflight lists the ones to change.
 
-**5. Run Preflight again,** in the same window. Now every check must pass:
-   - *UpgradeMap.json loaded*: it comes with this package. The line names the free version it was made from.
+**5. Run Preflight again,** in the same window (it starts empty each time Unity reloads your scripts). Now it must say
+**"✓ Everything is in place"**. If it doesn't:
+   - *UpgradeMap.json*: it comes with this package. If it isn't found, see Troubleshooting.
    - *Every file that uses Pepper is saved as text*: if it's ✗ now, **don't switch to Force Text**. Free has to come back
      first; see Troubleshooting.
-   - *Free package DLLs are removed*: if flagged, finish step 3.
-   - *Paid source scripts resolved*: if flagged, the line says why: the full version isn't in the project, Unity is still
-     compiling, or a script doesn't compile.
-   - Lines with ⚠ don't stop you. Two are normal: `AudioEmitterEditor` has no source counterpart, and `AudioAudition` matched
-     more than one script. Neither is ever saved in a project.
+   - *The free version is still installed*: finish step 3.
+   - *The full version*: the line says what's wrong: it isn't in the project, Unity is still compiling, or a script doesn't
+     compile.
 
 **6. Scan Project (Dry Run).** Nothing is written. Read the report:
    - The file and reference counts should look right for the size of your project.
-   - *"Unmatched map types"* are classes that were in free but have no script of their own in the full version. They're
-     reported and left alone, never guessed at. `AudioEmitterEditor` is always there; it's harmless.
-   - *"Already-stripped references"* are script references that are empty, so nobody can tell what they pointed at. Some
-     Unity files always have a few (URP's `DefaultVolumeProfile`, for example). If one of your audio assets still shows a
-     missing script at the end, restore that file from your backup and run the tool again.
+   - *"Types with no script of their own in the full version"*, if it's there, lists classes that were in free and that the
+     tool can't match. They're reported and left alone, never guessed at.
+   - *"Script references are empty"*: nobody can tell what they pointed at, so they're left alone. Some Unity files always
+     have a few (URP's `DefaultVolumeProfile`, for example). If one of your audio assets still shows a missing script at the
+     end, restore that file from your backup and run the tool again.
 
 **7. Apply.** Type `UPGRADE`, click Apply, confirm. The files it changes are zipped to
 `<project>/Backups/UpgradeFromFree_<date>.zip` first.
@@ -116,8 +115,9 @@ only needed once. Keep your backup and the zip in `Backups/` until you're happy.
 | Preflight: *files that use Pepper are saved in binary*, and **free is already gone** | Nothing is lost, but don't switch to Force Text yet: with free gone, Unity leaves your prefabs in binary. 1. If the full version is in the project, delete its folder. 2. Install free again. 3. Set Asset Serialization to Mixed, then to Force Text. 4. Run Preflight; when the line is ✓, go on from step 3. |
 | You switched to Force Text after removing free (older versions of this guide said to) | The same fix as above. It works even if you already ran Apply. |
 | Preflight: *UpgradeMap.json not found* | This package didn't install completely. Remove it and install it again (step 1). |
-| Preflight: *Free DLL still present* | The free package is still installed. Remove it in the Package Manager; deleting its files by hand isn't the same. |
+| Preflight: *the free version is still installed*, after you removed it | The free package is still installed. Remove it in the Package Manager; deleting its files by hand isn't the same. |
 | Preflight: *the full version isn't in the project yet* | Import it (step 4) and wait for Unity to finish compiling. |
+| Preflight: *the full version was imported while the free version was still here* | Remove free, then import the full version again: some of its files were left out the first time. |
 | Preflight: *Unity can't load it until every script compiles* | Fix the errors in the Console. If the line lists assembly definitions of yours, add the full version to them (step 4). |
 | The full version's icons are missing, or its convolution reverb doesn't work | It was imported while free was still installed. Import it again. |
 | Dry run finds 0 references but my assets are missing scripts | Either the missing scripts belong to something else, or the assets were saved while missing. Restore them from your backup and run it again. |
