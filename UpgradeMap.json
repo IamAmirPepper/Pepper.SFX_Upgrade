@@ -1,6 +1,6 @@
 {
-    "version": "3.1.3",
-    "generatedUtc": "2026-12-29 15:35:33Z",
+    "version": "3.1.6",
+    "generatedUtc": "2026-12-30 15:29:23Z",
     "dlls": [
         {
             "assembly": "SFXSystem.Runtime",
@@ -63,12 +63,32 @@
                     "type": "AudioSystem.AudioSwitchGroup"
                 },
                 {
+                    "fileId": -1615099014,
+                    "type": "AudioSystem.AuditionFeed"
+                },
+                {
+                    "fileId": -1925406520,
+                    "type": "AudioSystem.AuditionTap"
+                },
+                {
                     "fileId": -432470081,
                     "type": "AudioSystem.BeatScheduler"
                 },
                 {
                     "fileId": -1475013664,
                     "type": "AudioSystem.BlendContainer"
+                },
+                {
+                    "fileId": 1705880822,
+                    "type": "AudioSystem.LayerGainFilter"
+                },
+                {
+                    "fileId": 1961467656,
+                    "type": "AudioSystem.ListeningPoint"
+                },
+                {
+                    "fileId": 1523866025,
+                    "type": "AudioSystem.Metering.OutputTap"
                 },
                 {
                     "fileId": -1614317285,
