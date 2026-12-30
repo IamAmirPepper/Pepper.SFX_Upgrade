@@ -2,8 +2,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.IO.Compression;
-using System.Text;
 using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEditor.Compilation;
@@ -16,8 +14,9 @@ namespace AudioSystem.UpdateToPaid.Editor
     /// reference that pointed at the FREE package's precompiled DLLs so it points at the PAID
     /// package's source scripts instead — events, containers, buses, scenes, prefabs all come back.
     ///
-    /// <para>Strictly ordered: Preflight → Dry Run (always, no opt-out) → Apply (zip backup +
-    /// typed confirmation, F1) → Verify. The rewrite matches each <c>{fileID, guid}</c> PAIR in one
+    /// <para>Strictly ordered: Preflight (which also adds the full version to the user's assembly
+    /// definitions, <see cref="UserAssemblies"/>) → Dry Run (always, no opt-out) → Apply (zip backup +
+    /// typed confirmation, F1; every file or none, <see cref="ProjectFiles"/>) → Verify, which Apply runs. The rewrite matches each <c>{fileID, guid}</c> PAIR in one
     /// pattern — never the id or guid independently — so an unrelated asset can't be corrupted.
     /// Idempotent: a second Apply finds nothing to do.</para>
     ///
@@ -57,12 +56,13 @@ namespace AudioSystem.UpdateToPaid.Editor
         private readonly List<Check> _preflight = new List<Check>();
         [NonSerialized] private bool _preflightRan, _preflightOk;
         [NonSerialized] private string _whatNow; // under the checks: what to do next
+        [NonSerialized] private UserAssemblies.Result _asmdefs; // the user's assembly definitions that use Pepper
+        [NonSerialized] private string _asmdefError;
 
         // ---- Scan / apply state ----------------------------------------------------------------
         private sealed class FileHit { public string Path; public int Rewrites; public int UnknownIds; }
         private readonly List<FileHit> _hits = new List<FileHit>();
-        private readonly List<string> _asmdefUsers = new List<string>(); // F5: user asmdefs on the DLLs
-        [NonSerialized] private int _totalUnknownIds, _strippedRefs, _filesScanned;
+        [NonSerialized] private int _totalUnknownIds, _strippedRefs, _filesScanned, _dllLists;
         [NonSerialized] private bool _dryRunDone, _applied, _scanCancelled;
         [NonSerialized] private string _currentFile;
 
@@ -78,6 +78,51 @@ namespace AudioSystem.UpdateToPaid.Editor
         {
             var w = GetWindow<UpgradeFromFreeWindow>("Upgrade From Free");
             w.minSize = new Vector2(560, 480);
+        }
+
+        internal static void OpenAndRunPreflight()
+        {
+            Open();
+            GetWindow<UpgradeFromFreeWindow>().RunPreflight();
+        }
+
+        // =========================================================================================
+        //  Keeping Preflight up to date: every step of the swap makes Unity compile, so once the user has run it, it runs
+        //  again after each compile, whether that worked (Unity reloads the window) or not (it doesn't).
+        // =========================================================================================
+
+        private const string KeepRunningKey = "SFXSystem.UpdateToPaid.KeepPreflightRunning";
+        private const string DoneKey = "SFXSystem.UpdateToPaid.Done"; // what Apply and Verify said, for after a reload
+
+        private void OnEnable()
+        {
+            CompilationPipeline.compilationFinished += OnCompiled;
+            OnCompiled(null);
+        }
+
+        private void OnDisable()
+        {
+            CompilationPipeline.compilationFinished -= OnCompiled;
+            EditorApplication.update -= RunAgainWhenIdle;
+        }
+
+        private void OnCompiled(object _)
+        {
+            EditorApplication.update -= RunAgainWhenIdle;
+            if (SessionState.GetBool(KeepRunningKey, false)) EditorApplication.update += RunAgainWhenIdle;
+        }
+
+        private void RunAgainWhenIdle()
+        {
+            if (EditorApplication.isCompiling || EditorApplication.isUpdating) return;
+            EditorApplication.update -= RunAgainWhenIdle;
+            if (!_applied)
+            {
+                RunPreflight();
+                // Once the upgrade is done, a window left open doesn't slow down every compile.
+                if (_preflightOk && SessionState.GetString(DoneKey, "") != "") SessionState.SetBool(KeepRunningKey, false);
+            }
+            Repaint();
         }
 
         // =========================================================================================
@@ -114,9 +159,21 @@ namespace AudioSystem.UpdateToPaid.Editor
 
         private void RunPreflight()
         {
-            _preflight.Clear(); _whatNow = null;
+            SessionState.SetBool(KeepRunningKey, true);
+            try { CheckEverything(); }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                Add(CheckState.Problem, $"A file couldn't be read, so the checks stopped. Close any program that may have it open.\n  {e.Message}");
+                _preflightRan = true; _preflightOk = false; _whatNow = FixProblems;
+            }
+        }
+
+        private void CheckEverything()
+        {
+            _preflightOk = false;
+            _preflight.Clear(); _whatNow = null; _asmdefs = null; _asmdefError = null;
             _rewrites.Clear(); _unmatched.Clear(); _duplicates.Clear();
-            _dryRunDone = _applied = false; _hits.Clear(); _asmdefUsers.Clear();
+            _dryRunDone = _applied = false; _hits.Clear();
             _verifyResult = null; _applyError = null;
 
             // 1. Map present + parseable.
@@ -147,7 +204,20 @@ namespace AudioSystem.UpdateToPaid.Editor
                 ? "Every file that uses Pepper is saved as text."
                 : BinaryProblem(binary, dllsGone));
 
-            // 3. Free DLLs must be gone (identical assembly names cannot coexist with the source). Until the user gets
+            // 3. The user's own assembly definitions reference the full version. Best done while free is still in, so that
+            // the swap breaks nothing; done after it, it brings the user's scripts back.
+            _asmdefs = UserAssemblies.Find();
+            bool asmdefsOk = _asmdefs.ToChange.Count == 0;
+            if (!asmdefsOk)
+                Add(CheckState.Next, $"{_asmdefs.ToChange.Count} of your assembly definitions use Pepper, and need the full version added to them. The button below does it:\n" +
+                    ListFiles(_asmdefs.ToChange.ConvertAll(a => $"{a.Path}   (+ {string.Join(", ", a.Add)})")));
+            else if (_asmdefs.Using > 0 && _asmdefs.CantChange.Count == 0)
+                Add(CheckState.Ok, $"Your assembly definitions that use Pepper ({_asmdefs.Using}) are ready for the full version.");
+            if (_asmdefs.CantChange.Count > 0)
+                Add(CheckState.Problem, "These packages use Pepper and need the full version added to them, but Unity keeps them read-only. Copy each package's folder from " +
+                    "Library/PackageCache into the project's Packages folder, which makes it yours to change, then run Preflight again:\n" + ListFiles(_asmdefs.CantChange));
+
+            // 4. Free DLLs must be gone (identical assembly names cannot coexist with the source). Until the user gets
             // there, that's the next step and not an error: Preflight is meant to be run while free is installed.
             string fullAsmdef = CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("SFXSystem.Runtime");
             bool fullIsIn = !string.IsNullOrEmpty(fullAsmdef);
@@ -161,7 +231,7 @@ namespace AudioSystem.UpdateToPaid.Editor
             else
                 Add(CheckState.Next, $"The free version is still installed ({dllsPresent[0]}). Removing it is your next step.");
 
-            // 4. Paid source present: resolve every map type to its source script's meta GUID.
+            // 5. Paid source present: resolve every map type to its source script's meta GUID.
             var typeToGuid = BuildSourceTypeIndex(_map);
             foreach (var dll in _map.dlls)
             {
@@ -192,8 +262,11 @@ namespace AudioSystem.UpdateToPaid.Editor
                 Add(CheckState.Next, dllsGone
                     ? "The full version isn't in the project yet. Importing it is your next step."
                     : "The full version isn't in the project yet. It comes after you remove the free version.");
-            else if (dllsGone) // with both in the project, check 3 says what to do
-                Add(CheckState.Problem, SourceProblem(fullAsmdef));
+            else if (dllsGone && !asmdefsOk)
+                Add(CheckState.Next, "The full version is in the project. Unity loads it once your assembly definitions have it.");
+            else if (dllsGone) // with both in the project, check 4 says what to do
+                // One script that doesn't compile, anywhere in the project, keeps Unity from loading any new code.
+                Add(CheckState.Problem, "The full version is in the project, but Unity can't load it until every script compiles. Fix the errors in the Console, then run Preflight again.");
 
             // Without the full version nothing matches, so the count would only alarm.
             if (sourceOk && _unmatched.Count > 0)
@@ -201,21 +274,26 @@ namespace AudioSystem.UpdateToPaid.Editor
             if (_duplicates.Count > 0)
                 Add(CheckState.Ok, $"⚠ {_duplicates.Count} type(s) are in more than one of the full version's scripts. The scan reports any file that uses them, and leaves it alone: {string.Join(", ", _duplicates)}");
 
-            _preflightOk = mapOk && textOk && dllsGone && sourceOk;
+            _preflightOk = mapOk && textOk && asmdefsOk && dllsGone && sourceOk;
             _preflightRan = true;
 
-            if (_preflightOk) _whatNow = "✓ Everything is in place. Go on to 2 and click Scan Project.";
+            string done = SessionState.GetString(DoneKey, "");
+            if (_preflightOk && done != "" && !done.Contains("✗")) _whatNow =
+                "✓ The upgrade is done. You can remove this tool: Window ▸ Package Manager ▸ In Project ▸ Pepper.SFX Upgrade From Free ▸ Remove.";
+            else if (_preflightOk) _whatNow = "✓ Everything is in place. Go on to 2 and click Scan Project.";
             else if (_preflight.Exists(c => c.State == CheckState.Problem)) _whatNow = FixProblems;
+            else if (!asmdefsOk) _whatNow = $"Next: click \"{AddButton}\". Unity then compiles your scripts, and Preflight runs again by itself.";
             else if (compiling) _whatNow = "Wait for Unity to finish compiling, then run Preflight again.";
-            else if (dllsGone) _whatNow = "Next: import the full version, wait for Unity to finish compiling, then run Preflight again.\n" + DontSave;
+            else if (dllsGone) _whatNow = "Next: import the full version. Preflight runs again by itself once Unity has finished compiling.\n" + DontSave;
             else _whatNow =
                 "✓ Ready: you can remove the free version now. The lines marked ▸ are your next steps, not errors.\n" +
                 "1. Check that you have a backup: a commit, or a copy of the whole project folder.\n" +
                 "2. Remove the free version: Window ▸ Package Manager ▸ In Project ▸ Pepper's SFX System ▸ Remove.\n" +
                 "3. Import the full version, and wait for Unity to finish compiling.\n" +
-                "4. Come back here and run Preflight again.\n" + DontSave;
+                "4. Come back here. Preflight will have run again.\n" + DontSave;
         }
 
+        private const string AddButton = "Add the full version to my assembly definitions";
         private const string FixProblems = "Fix what's marked ✗, then run Preflight again.";
         private const string DontSave =
             "Until Apply is done, your audio assets show \"Missing (Mono Script)\" and your own scripts may show errors. " +
@@ -231,29 +309,20 @@ namespace AudioSystem.UpdateToPaid.Editor
             foreach (var d in map.dlls) ids.Add(BinaryGuid(d.guid));
 
             var found = new List<string>();
-            var files = CandidateFiles();
+            var files = ProjectFiles.Assets();
             try
             {
                 for (int i = 0; i < files.Count; i++)
                 {
                     if (i % 100 == 0) EditorUtility.DisplayProgressBar("Upgrade From Free — preflight", files[i], (float)i / files.Count);
-                    if (IsTextAsset(files[i])) continue;
+                    if (ProjectFiles.IsText(files[i])) continue;
                     byte[] bytes = File.ReadAllBytes(files[i]);
                     foreach (var id in ids)
-                        if (bytes.AsSpan().IndexOf(id) >= 0) { found.Add(ToRelative(files[i])); break; }
+                        if (bytes.AsSpan().IndexOf(id) >= 0) { found.Add(ProjectFiles.Name(files[i])); break; }
                 }
             }
             finally { EditorUtility.ClearProgressBar(); }
             return found;
-        }
-
-        // Unity's text assets start with "%YAML".
-        private static bool IsTextAsset(string path)
-        {
-            using var fs = File.OpenRead(path);
-            var head = new byte[8];
-            int n = fs.Read(head, 0, head.Length);
-            return Encoding.ASCII.GetString(head, 0, n).Contains("%YAML");
         }
 
         // A binary asset holds a guid as 16 bytes, each with its two hex digits swapped ("18" is 0x81).
@@ -284,80 +353,6 @@ namespace AudioSystem.UpdateToPaid.Editor
             const int max = 10;
             string list = "  " + string.Join("\n  ", files.GetRange(0, Math.Min(max, files.Count)));
             return files.Count > max ? $"{list}\n  and {files.Count - max} more" : list;
-        }
-
-        // ---- Check 4: why the full version's scripts can't be found ----------------------------
-
-        [Serializable] private sealed class AsmdefJson { public string[] references = null; public string[] precompiledReferences = null; }
-
-        private static string SourceProblem(string runtime)
-        {
-            // One script that doesn't compile, anywhere in the project, keeps Unity from loading any new code.
-            string label = "The full version is in the project, but Unity can't load it until every script compiles. Fix the errors in the Console, then run Preflight again.";
-            var asmdefs = AsmdefsToFix(runtime);
-            if (asmdefs.Count > 0)
-                label += "\nThese assembly definitions of yours use Pepper. Free's DLLs were added to them automatically; the full version has to be added by hand. " +
-                         "Select each one, change it as below under Assembly Definition References, and click Apply:\n  " + string.Join("\n  ", asmdefs);
-            return label;
-        }
-
-        // The user's own asmdefs whose code uses Pepper without referencing the full version's assemblies.
-        private static List<string> AsmdefsToFix(string runtimeAsmdef)
-        {
-            var result = new List<string>();
-            string editorAsmdef = CompilationPipeline.GetAssemblyDefinitionFilePathFromAssemblyName("SFXSystem.Editor");
-            string fullRoot = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(runtimeAsmdef) ?? ".", "..")) + Path.DirectorySeparatorChar;
-            foreach (string asmdef in CandidateFiles(".asmdef"))
-            {
-                string dir = Path.GetDirectoryName(Path.GetFullPath(asmdef));
-                if (dir == null || (dir + Path.DirectorySeparatorChar).StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase)) continue;
-
-                AsmdefJson json;
-                try { json = JsonUtility.FromJson<AsmdefJson>(File.ReadAllText(asmdef)); }
-                catch (ArgumentException) { continue; } // broken JSON: Unity's own error names the file
-                if (json == null) continue;
-
-                UsesPepper(dir, out bool runtimeCode, out bool editorCode);
-                var add = new List<string>();
-                if (runtimeCode && !References(json, "SFXSystem.Runtime", runtimeAsmdef)) add.Add("SFXSystem.Runtime");
-                if (editorCode && !References(json, "SFXSystem.Editor", editorAsmdef)) add.Add("SFXSystem.Editor");
-                if (add.Count == 0) continue;
-
-                bool listsDll = json.precompiledReferences != null && Array.Exists(json.precompiledReferences, r => r.StartsWith("SFXSystem.", StringComparison.Ordinal));
-                result.Add($"{ToRelative(asmdef)}: add {string.Join(" and ", add)}" +
-                           (listsDll ? ", and take the SFXSystem DLLs off Assembly References" : ""));
-            }
-            return result;
-        }
-
-        private static bool References(AsmdefJson json, string assembly, string asmdefPath)
-        {
-            if (json.references == null) return false;
-            string byGuid = "GUID:" + AssetDatabase.AssetPathToGUID(asmdefPath);
-            return Array.Exists(json.references, r => r == assembly || r.Equals(byGuid, StringComparison.OrdinalIgnoreCase));
-        }
-
-        private static readonly Regex RuntimeUse = new Regex(@"\busing\s+(static\s+)?AudioSystem\b|\bAudioSystem\.", RegexOptions.Compiled);
-        private static readonly Regex EditorUse = new Regex(@"\bAudioSystemEditor\b", RegexOptions.Compiled);
-
-        // Reads the scripts in this asmdef's folder, leaving out folders with an asmdef (or asmref) of their own.
-        private static void UsesPepper(string dir, out bool runtimeCode, out bool editorCode)
-        {
-            runtimeCode = editorCode = false;
-            var folders = new Stack<string>();
-            folders.Push(dir);
-            while (folders.Count > 0 && !(runtimeCode && editorCode))
-            {
-                string folder = folders.Pop();
-                foreach (string f in Directory.GetFiles(folder, "*.cs"))
-                {
-                    string code = File.ReadAllText(f);
-                    runtimeCode |= RuntimeUse.IsMatch(code);
-                    editorCode |= EditorUse.IsMatch(code);
-                }
-                foreach (string sub in Directory.GetDirectories(folder))
-                    if (Directory.GetFiles(sub, "*.asmdef").Length == 0 && Directory.GetFiles(sub, "*.asmref").Length == 0) folders.Push(sub);
-            }
         }
 
         // FullName → source .cs meta GUID, restricted to the paid assemblies named in the map.
@@ -400,38 +395,19 @@ namespace AudioSystem.UpdateToPaid.Editor
         //  Step 2/3 — Scan (dry run) and Apply share one pass (PLAN §3.2–3.3)
         // =========================================================================================
 
-        // F2: Assets/ + embedded local packages (physical folders under Packages/), never the cache.
-        private static List<string> CandidateFiles(string extensionFilter = null)
-        {
-            var files = new List<string>();
-            string projectRoot = Path.GetDirectoryName(Application.dataPath);
-            var roots = new List<string> { Application.dataPath };
-            string packagesDir = Path.Combine(projectRoot ?? ".", "Packages");
-            if (Directory.Exists(packagesDir))
-                foreach (var d in Directory.GetDirectories(packagesDir)) roots.Add(d);
-
-            string[] exts = extensionFilter != null ? new[] { extensionFilter } : new[] { ".unity", ".prefab", ".asset" };
-            foreach (string root in roots)
-                foreach (string f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
-                    foreach (string ext in exts)
-                        if (f.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) { files.Add(f); break; }
-            return files;
-        }
-
         private static readonly Regex StrippedRef = new Regex(@"m_Script:\s*\{fileID:\s*0\}", RegexOptions.Compiled);
 
         private void Scan(bool write)
         {
-            _hits.Clear(); _asmdefUsers.Clear();
-            _totalUnknownIds = _strippedRefs = _filesScanned = 0;
+            _hits.Clear();
+            _totalUnknownIds = _strippedRefs = _filesScanned = _dllLists = 0;
             _applyError = null; _scanCancelled = false; _currentFile = null;
 
-            var files = CandidateFiles();
-            var toBackup = new List<string>();
+            var files = ProjectFiles.Assets();
             try
             {
                 // Pass 1 (dry) / single pass (apply): find + rewrite in memory, collect hits.
-                var pending = new List<(string path, string newText, bool hadBom)>();
+                var pending = new List<ProjectFiles.Change>();
                 for (int i = 0; i < files.Count; i++)
                 {
                     if (i % 50 == 0 && EditorUtility.DisplayCancelableProgressBar(
@@ -440,7 +416,7 @@ namespace AudioSystem.UpdateToPaid.Editor
                         throw new OperationCanceledException("Cancelled by user.");
 
                     _currentFile = files[i];
-                    string text = ReadText(files[i], out bool hadBom);
+                    string text = ProjectFiles.ReadBytes(files[i]);
                     _filesScanned++;
 
                     // Stripped refs are counted on every file (they no longer carry our guid at all).
@@ -466,33 +442,28 @@ namespace AudioSystem.UpdateToPaid.Editor
                     }
 
                     if (fileRewrites == 0 && fileUnknown == 0) continue;
-                    _hits.Add(new FileHit { Path = ToRelative(files[i]), Rewrites = fileRewrites, UnknownIds = fileUnknown });
+                    _hits.Add(new FileHit { Path = ProjectFiles.Name(files[i]), Rewrites = fileRewrites, UnknownIds = fileUnknown });
                     _totalUnknownIds += fileUnknown;
 
-                    if (write && fileRewrites > 0)
-                    {
-                        toBackup.Add(files[i]);
-                        pending.Add((files[i], newText, hadBom));
-                    }
+                    if (write && fileRewrites > 0) pending.Add(ProjectFiles.Change.FromBytes(files[i], newText));
                 }
+
+                // F5: assembly definitions that list free's DLLs by hand. They have the full version by now (Preflight).
+                _currentFile = null;
+                var lists = UserAssemblies.WithoutFreeDlls();
+                _dllLists = lists.Count;
 
                 if (write)
                 {
-                    // F1: zip the untouched originals BEFORE the first write.
-                    _backupZip = WriteBackupZip(toBackup);
-                    foreach (var (path, newText, hadBom) in pending)
-                        File.WriteAllText(path, newText, new UTF8Encoding(hadBom));
-                    AssetDatabase.Refresh();
+                    pending.AddRange(lists);
+                    _backupZip = ProjectFiles.WriteAll(pending); // F1: originals zipped first; every file or none
                     _applied = true;
-                }
-
-                // F5: user asmdefs that precompiled-reference the free DLLs — report only, never edit.
-                foreach (string asmdef in CandidateFiles(".asmdef"))
-                {
-                    _currentFile = asmdef;
-                    string t = File.ReadAllText(asmdef);
-                    foreach (var rw in _rewrites)
-                        if (t.Contains(rw.Assembly + ".dll")) { _asmdefUsers.Add(ToRelative(asmdef)); break; }
+                    try
+                    {
+                        Verify(); // before the refresh: changed assembly definitions make Unity reload this window
+                        SessionState.SetString(DoneKey, AppliedMessage + "\n" + _verifyResult);
+                    }
+                    finally { AssetDatabase.Refresh(); }
                 }
 
                 _dryRunDone = true;
@@ -500,8 +471,8 @@ namespace AudioSystem.UpdateToPaid.Editor
             catch (OperationCanceledException) { _scanCancelled = true; /* partial report shown as such */ }
             catch (Exception e)
             {
-                _applyError = $"{e.GetType().Name}: {e.Message} (while processing '{_currentFile ?? "n/a"}')";
-                Debug.LogError($"[UpgradeFromFree] {(write ? "Apply" : "Dry run")} failed on '{_currentFile}': {e}");
+                _applyError = e.Message + (_currentFile != null ? $" (while reading {ProjectFiles.Name(_currentFile)})" : "");
+                Debug.LogError($"[UpgradeFromFree] {(write ? "Apply" : "Dry run")} failed: {e}");
             }
             finally { EditorUtility.ClearProgressBar(); }
         }
@@ -513,17 +484,19 @@ namespace AudioSystem.UpdateToPaid.Editor
         private void Verify()
         {
             int survivors = 0; var where = new List<string>();
-            var files = CandidateFiles();
+            var files = ProjectFiles.Assets();
             try
             {
                 for (int i = 0; i < files.Count; i++)
                 {
                     if (i % 100 == 0) EditorUtility.DisplayProgressBar("Upgrade From Free — verifying", files[i], (float)i / files.Count);
-                    string text = ReadText(files[i], out _);
+                    string text = ProjectFiles.ReadBytes(files[i]);
                     foreach (var rw in _rewrites)
                     {
-                        int c = rw.Pattern.Matches(text).Count;
-                        if (c > 0) { survivors += c; if (where.Count < 10) where.Add($"{ToRelative(files[i])} ({c})"); }
+                        // The DLL's id on its own, not the pattern Apply rewrites, so nothing written another way is missed.
+                        int c = 0;
+                        for (int at = text.IndexOf(rw.Guid, StringComparison.Ordinal); at >= 0; at = text.IndexOf(rw.Guid, at + 1, StringComparison.Ordinal)) c++;
+                        if (c > 0) { survivors += c; if (where.Count < 10) where.Add($"{ProjectFiles.Name(files[i])} ({c})"); }
                     }
                 }
             }
@@ -544,46 +517,6 @@ namespace AudioSystem.UpdateToPaid.Editor
         }
 
         // =========================================================================================
-        //  Helpers
-        // =========================================================================================
-
-        private static string ReadText(string path, out bool hadBom)
-        {
-            var bytes = File.ReadAllBytes(path);
-            hadBom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
-            return Encoding.UTF8.GetString(bytes, hadBom ? 3 : 0, bytes.Length - (hadBom ? 3 : 0));
-        }
-
-        private static string ToRelative(string full)
-        {
-            string root = Path.GetDirectoryName(Application.dataPath) ?? "";
-            full = Path.GetFullPath(full);
-            return full.StartsWith(root) ? full.Substring(root.Length + 1).Replace('\\', '/') : full;
-        }
-
-        // F1: zip originals to <project>/Backups/UpgradeFromFree_<stamp>.zip (outside Assets — never imports).
-        private static string WriteBackupZip(List<string> files)
-        {
-            if (files.Count == 0) return null;
-            string root = Path.GetDirectoryName(Application.dataPath) ?? ".";
-            string dir = Path.Combine(root, "Backups");
-            Directory.CreateDirectory(dir);
-            string zipPath = Path.Combine(dir, $"UpgradeFromFree_{DateTime.Now:yyyyMMdd_HHmmss}.zip");
-            using (var fs = new FileStream(zipPath, FileMode.CreateNew))
-            using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
-            {
-                foreach (string f in files)
-                {
-                    var entry = zip.CreateEntry(ToRelative(f), System.IO.Compression.CompressionLevel.Optimal);
-                    using var es = entry.Open();
-                    var bytes = File.ReadAllBytes(f);
-                    es.Write(bytes, 0, bytes.Length);
-                }
-            }
-            return zipPath;
-        }
-
-        // =========================================================================================
         //  GUI
         // =========================================================================================
 
@@ -593,20 +526,23 @@ namespace AudioSystem.UpdateToPaid.Editor
 
             EditorGUILayout.HelpBox(
                 "Moves a project from the free version to the full one without losing what you made.\n" +
-                "Run Preflight first, while the free version is still installed: it says when you can remove it, and what comes next. " +
-                "Nothing is written until Apply, which zips every file it changes into Backups/ first.",
+                "Run Preflight first, while the free version is still installed: it gets your project ready, says when you can remove free, and what comes next. " +
+                "Nothing is written until you click one of the buttons that say so, and every file they change is zipped into Backups/ first.",
                 MessageType.Info);
 
             // ---- 1. Preflight ----
             EditorGUILayout.Space(4);
             EditorGUILayout.LabelField("1 — Preflight", EditorStyles.boldLabel);
-            if (GUILayout.Button("Run Preflight", GUILayout.Height(24))) RunPreflight();
+            if (GUILayout.Button("Run Preflight", GUILayout.Height(24))) { SessionState.EraseString(DoneKey); RunPreflight(); }
             if (_preflightRan)
             {
                 foreach (var c in _preflight)
                     EditorGUILayout.HelpBox((c.State == CheckState.Ok ? "✓  " : c.State == CheckState.Next ? "▸  " : "✗  ") + c.Label,
                                             c.State == CheckState.Problem ? MessageType.Error : MessageType.None);
                 EditorGUILayout.HelpBox(_whatNow, _whatNow == FixProblems ? MessageType.Warning : MessageType.Info);
+                if (_asmdefs != null && _asmdefs.ToChange.Count > 0 && GUILayout.Button($"{AddButton} ({_asmdefs.ToChange.Count})", GUILayout.Height(28)))
+                    AddFullVersion();
+                if (_asmdefError != null) EditorGUILayout.HelpBox($"✗  {_asmdefError}", MessageType.Error);
             }
 
             // ---- 2. Dry run ----
@@ -625,7 +561,7 @@ namespace AudioSystem.UpdateToPaid.Editor
                 EditorGUILayout.LabelField("3 — Apply", EditorStyles.boldLabel);
                 if (_dryRunDone && !_applied && HitRewriteTotal > 0)
                     EditorGUILayout.HelpBox(
-                        $"Will rewrite {HitRewriteTotal} reference(s) across {_hits.Count} file(s). A zip of the " +
+                        $"Will rewrite {HitRewriteTotal} reference(s) across {_hits.Count} file(s), all of them or none. A zip of the " +
                         "originals is written to Backups/ first. Commit or back up your project before applying. " +
                         $"Type {ConfirmToken} to enable the button.", MessageType.Warning);
                 _confirmText = EditorGUILayout.TextField("Confirmation", _confirmText);
@@ -640,23 +576,42 @@ namespace AudioSystem.UpdateToPaid.Editor
             }
             if (_applied)
             {
-                EditorGUILayout.HelpBox($"✓ Applied. Backup: {_backupZip}\n" +
-                    "If a scene was open during Apply, reopen it (File ▸ Open Scene) so the editor reloads the fixed references.",
-                    MessageType.Info);
+                EditorGUILayout.HelpBox(AppliedMessage, MessageType.Info);
             }
-            if (_applyError != null) EditorGUILayout.HelpBox($"Failed: {_applyError} — nothing partial was refreshed; restore from Backups/ if needed.", MessageType.Error);
+            if (_applyError != null) EditorGUILayout.HelpBox($"Failed: {_applyError}", MessageType.Error);
 
             // ---- 4. Verify ----
             using (new EditorGUI.DisabledScope(!_applied))
             {
                 EditorGUILayout.Space(6);
                 EditorGUILayout.LabelField("4 — Verify", EditorStyles.boldLabel);
-                if (GUILayout.Button("Verify (re-scan for surviving references)", GUILayout.Height(24))) Verify();
+                if (GUILayout.Button("Verify again (Apply has done it once)", GUILayout.Height(24))) Verify();
             }
+            string done = _applied ? null : SessionState.GetString(DoneKey, null); // Unity has reloaded since
             if (_verifyResult != null)
                 EditorGUILayout.HelpBox(_verifyResult, _verifyResult.StartsWith("✓") ? MessageType.Info : MessageType.Error);
+            else if (!string.IsNullOrEmpty(done))
+                EditorGUILayout.HelpBox(done, done.Contains("✗") ? MessageType.Error : MessageType.Info);
 
             EditorGUILayout.EndScrollView();
+        }
+
+        private string AppliedMessage => $"✓ Applied. Backup: {_backupZip}\n" +
+            "If Unity asks about scenes that were modified externally, click Reload. If it didn't ask, reopen the open scene without saving it.";
+
+        private void AddFullVersion()
+        {
+            _asmdefError = null;
+            try
+            {
+                UserAssemblies.AddFullVersion(_asmdefs.ToChange);
+                AssetDatabase.Refresh(); // compiles, and Preflight runs again after it
+            }
+            catch (Exception e)
+            {
+                _asmdefError = e.Message;
+                Debug.LogError($"[UpgradeFromFree] Adding the full version to the assembly definitions failed: {e}");
+            }
         }
 
         private void DrawReport()
@@ -684,11 +639,9 @@ namespace AudioSystem.UpdateToPaid.Editor
                 EditorGUILayout.LabelField($"Types with no script of their own in the full version ({_unmatched.Count}):", EditorStyles.miniBoldLabel);
                 foreach (var t in _unmatched) EditorGUILayout.LabelField("  " + t, EditorStyles.miniLabel);
             }
-            if (_asmdefUsers.Count > 0)
-                EditorGUILayout.HelpBox(
-                    "Your own asmdef(s) reference the free DLLs under precompiledReferences — switch them to " +
-                    "assembly-definition references manually (this tool never edits your code):\n  " +
-                    string.Join("\n  ", _asmdefUsers), MessageType.Warning);
+            if (_dllLists > 0)
+                EditorGUILayout.LabelField(_applied ? $"Took the free DLLs off {_dllLists} assembly definition(s) of yours that listed them."
+                                                    : $"Apply also takes the free DLLs off {_dllLists} assembly definition(s) of yours that list them.", EditorStyles.miniLabel);
         }
     }
 }
